@@ -2,7 +2,7 @@ import express from 'express';
 import multer from 'multer';
 import path from 'path';
 import fs from 'fs';
-import { uploadVideo } from '../controllers/videoController.js';
+import { uploadVideo, deleteVideo, cleanupVideo } from '../controllers/videoController.js';
 
 const router = express.Router();
 
@@ -38,6 +38,10 @@ const upload = multer({
 
 // Upload video route
 router.post('/upload', upload.single('video'), uploadVideo);
+
+// Temp cleanup: page refresh / leave / replace upload
+router.post('/cleanup', cleanupVideo);
+router.delete('/:id', deleteVideo);
 
 export default router;
 

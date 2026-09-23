@@ -1,9 +1,9 @@
 import path from 'path';
 import fs from 'fs';
 import { execFileSync, execSync } from 'child_process';
-import sharp from 'sharp';
 import Caption from '../models/Caption.js';
 import { MAX_VIDEO_DURATION_SECONDS } from '../utils/videoDuration.js';
+import { renderCaptionOverlayFrame, buildCaptionAnimationKeyframes } from '../utils/captionOverlayRenderer.js';
 
 const FFMPEG_BIN = process.env.FFMPEG_PATH || 'ffmpeg';
 const FFPROBE_BIN = process.env.FFPROBE_PATH || 'ffprobe';
@@ -188,221 +188,9 @@ function probeVideoSize(videoPath) {
     return { width: 1280, height: 720 };
 }
 
-function escapeXml(text) {
-    return String(text)
-        .replace(/&/g, '&amp;')
-        .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;')
-        .replace(/"/g, '&quot;')
-        .replace(/'/g, '&apos;');
-}
-
-function wrapCaptionLines(text, maxChars = 36) {
-    const words = String(text || '').trim().split(/\s+/).filter(Boolean);
-    if (words.length === 0) return [''];
-
-    const lines = [];
-    let current = '';
-
-    for (const word of words) {
-        const next = current ? `${current} ${word}` : word;
-        if (next.length > maxChars && current) {
-            lines.push(current);
-            current = word;
-        } else {
-            current = next;
-        }
-    }
-    if (current) lines.push(current);
-    return lines.slice(0, 4);
-}
-
-function normalizeExportStyle(style) {
-    if (style === 'bottom-subtitle') return 'classic';
-    return style || 'classic';
-}
-
-function getStyleAccent(style) {
-    switch (normalizeExportStyle(style)) {
-        case 'kathmandu':
-            return '#f5e642';
-        case 'dhaka':
-            return '#ffe566';
-        case 'mumbai':
-            return '#38bdf8';
-        case 'welcome':
-            return '#ef4444';
-        case 'karaoke':
-            return '#38bdf8';
-        default:
-            return '#ffffff';
-    }
-}
-
-function splitWords(text) {
-    return String(text || '')
-        .trim()
-        .split(/\s+/)
-        .filter(Boolean);
-}
-
-async function renderCaptionPng({ text, videoWidth, style, outPath }) {
-    const styleId = normalizeExportStyle(style);
-    const words = splitWords(text);
-    const accent = getStyleAccent(styleId);
-    const highlightIdx = words.length > 1 ? Math.floor(words.length / 2) : 0;
-
-    // --- Kalakar-like stacked / accent templates ---
-    if (styleId === 'kathmandu' || styleId === 'dhaka' || styleId === 'mumbai') {
-        const isDhaka = styleId === 'dhaka';
-        const isKathmandu = styleId === 'kathmandu';
-        const fontSize = Math.max(
-            isDhaka ? 42 : 36,
-            Math.round(videoWidth * (isDhaka ? 0.07 : 0.055))
-        );
-        const lineHeight = Math.round(fontSize * (isKathmandu ? 0.95 : 1.05));
-        const fontFamily = isDhaka
-            ? "Impact, 'Arial Black', Helvetica, sans-serif"
-            : isKathmandu
-              ? "Impact, 'Arial Black', Helvetica, sans-serif"
-              : "Arial, Helvetica, sans-serif";
-        const transform = isDhaka || styleId === 'mumbai' ? 'uppercase' : 'lowercase';
-
-        const lines = [];
-        if (isKathmandu) {
-            for (let i = 0; i < words.length; i += 2) {
-                lines.push(words.slice(i, i + 2));
-            }
-        } else {
-            lines.push(words);
-        }
-
-        let wordOffset = 0;
-        const textRows = [];
-        let maxChars = 4;
-        lines.forEach((lineWords, li) => {
-            const y = Math.round(fontSize + li * lineHeight);
-            const spans = lineWords
-                .map((word, wi) => {
-                    const globalIdx = wordOffset + wi;
-                    const fill = globalIdx === highlightIdx ? accent : '#ffffff';
-                    const glow =
-                        isDhaka && globalIdx === highlightIdx
-                            ? `filter: url(#glow);`
-                            : '';
-                    return `<tspan fill="${fill}" style="${glow}">${escapeXml(word)}${wi < lineWords.length - 1 ? ' ' : ''}</tspan>`;
-                })
-                .join('');
-            wordOffset += lineWords.length;
-            maxChars = Math.max(maxChars, lineWords.join(' ').length);
-            textRows.push(
-                `<text x="50%" y="${y}" text-anchor="middle" font-size="${fontSize}" font-weight="900" font-family="${fontFamily}" letter-spacing="${isDhaka ? '2' : '1'}">${spans}</text>`
-            );
-        });
-
-        const canvasWidth = Math.min(
-            Math.round(videoWidth * 0.94),
-            Math.max(120, Math.ceil(maxChars * fontSize * 0.58))
-        );
-        const canvasHeight = Math.round(lines.length * lineHeight + fontSize * 0.4);
-
-        const svg = `<?xml version="1.0" encoding="UTF-8"?>
-<svg width="${canvasWidth}" height="${canvasHeight}" xmlns="http://www.w3.org/2000/svg">
-  <defs>
-    <filter id="glow" x="-50%" y="-50%" width="200%" height="200%">
-      <feGaussianBlur stdDeviation="4" result="blur"/>
-      <feMerge>
-        <feMergeNode in="blur"/>
-        <feMergeNode in="SourceGraphic"/>
-      </feMerge>
-    </filter>
-  </defs>
-  <g style="text-transform:${transform}">
-    ${textRows.join('\n    ')}
-  </g>
-</svg>`;
-
-        await sharp(Buffer.from(svg)).png().toFile(outPath);
-        return { width: canvasWidth, height: canvasHeight, isTopBar: false };
-    }
-
-    if (styleId === 'welcome') {
-        const big = words[highlightIdx] || words[words.length - 1] || text;
-        const lead = words.filter((_, i) => i !== words.indexOf(big)).join(' ') ||
-            words.slice(0, -1).join(' ');
-        const bigSize = Math.max(48, Math.round(videoWidth * 0.09));
-        const leadSize = Math.max(22, Math.round(videoWidth * 0.03));
-        const canvasWidth = Math.min(
-            Math.round(videoWidth * 0.9),
-            Math.max(160, Math.ceil(String(big).length * bigSize * 0.62))
-        );
-        const canvasHeight = leadSize + bigSize + 28;
-
-        const svg = `<?xml version="1.0" encoding="UTF-8"?>
-<svg width="${canvasWidth}" height="${canvasHeight}" xmlns="http://www.w3.org/2000/svg">
-  ${lead ? `<text x="50%" y="${leadSize}" text-anchor="middle" fill="#ffffff" font-size="${leadSize}" font-family="Georgia, 'Times New Roman', serif" font-style="italic">${escapeXml(lead)}</text>` : ''}
-  <text x="50%" y="${leadSize + bigSize + 4}" text-anchor="middle" fill="${accent}" font-size="${bigSize}" font-weight="900" font-family="Impact, 'Arial Black', Helvetica, sans-serif" letter-spacing="2">${escapeXml(String(big).toUpperCase())}</text>
-</svg>`;
-
-        await sharp(Buffer.from(svg)).png().toFile(outPath);
-        return { width: canvasWidth, height: canvasHeight, isTopBar: false };
-    }
-
-    // --- Classic / top-bar / karaoke boxed styles ---
-    const lines = wrapCaptionLines(text, Math.max(24, Math.floor(videoWidth / 28)));
-    const fontSize = Math.max(28, Math.round(videoWidth * 0.035));
-    const lineHeight = Math.round(fontSize * 1.35);
-    const padX = Math.round(fontSize * 0.9);
-    const padY = Math.round(fontSize * 0.55);
-    const radius = Math.round(fontSize * 0.35);
-    const textBlockHeight = lines.length * lineHeight;
-    const barHeight = textBlockHeight + padY * 2;
-    const estimatedTextWidth = Math.max(
-        ...lines.map((line) => Math.ceil(line.length * fontSize * 0.55)),
-        40
-    );
-    const contentWidth = Math.min(
-        Math.round(videoWidth * 0.88),
-        estimatedTextWidth + padX * 2
-    );
-    const isTopBar = styleId === 'top-bar';
-    const canvasWidth = isTopBar ? videoWidth : contentWidth;
-    const canvasHeight = isTopBar ? barHeight + 6 : barHeight;
-    const bg = isTopBar ? 'rgba(0,0,0,0.85)' : 'rgba(0,0,0,0.75)';
-    const karaokeAccent = styleId === 'karaoke' ? '#38bdf8' : null;
-
-    const textNodes = lines
-        .map((line, i) => {
-            const y = padY + fontSize + i * lineHeight;
-            return `<text x="50%" y="${y}" text-anchor="middle" fill="#ffffff" font-size="${fontSize}" font-weight="700" font-family="Arial, Helvetica, 'Noto Sans', 'Noto Sans Devanagari', 'Devanagari Sangam MN', sans-serif">${escapeXml(line)}</text>`;
-        })
-        .join('');
-
-    const svg = isTopBar
-        ? `<?xml version="1.0" encoding="UTF-8"?>
-<svg width="${canvasWidth}" height="${canvasHeight}" xmlns="http://www.w3.org/2000/svg">
-  <rect width="100%" height="${barHeight}" fill="${bg}"/>
-  <rect y="${barHeight}" width="100%" height="6" fill="rgba(56,189,248,0.85)"/>
-  ${textNodes}
-</svg>`
-        : `<?xml version="1.0" encoding="UTF-8"?>
-<svg width="${canvasWidth}" height="${canvasHeight}" xmlns="http://www.w3.org/2000/svg">
-  <rect x="0" y="0" width="100%" height="100%" rx="${radius}" ry="${radius}" fill="${bg}"/>
-  ${karaokeAccent ? `<rect x="0" y="0" width="8" height="100%" fill="${karaokeAccent}"/>` : ''}
-  ${textNodes}
-</svg>`;
-
-    await sharp(Buffer.from(svg)).png().toFile(outPath);
-
-    return {
-        width: canvasWidth,
-        height: canvasHeight,
-        isTopBar
-    };
-}
-
 /**
- * Burn captions into pixels using PNG overlays (works when libass is missing).
+ * Burn captions into pixels using full-frame template overlays
+ * (same fonts/layout ratios as Remotion preview).
  */
 async function exportWithOverlayBurn(videoPath, captions, captionStyle, outputPath, workDir) {
     const filters = getFfmpegFilters();
@@ -425,15 +213,50 @@ async function exportWithOverlayBurn(videoPath, captions, captionStyle, outputPa
     }
 
     const pngMeta = [];
+    let frameIndex = 0;
+    const MAX_OVERLAYS = 160;
+
     for (let i = 0; i < usable.length; i++) {
-        const outPath = path.join(workDir, `cap-overlay-${i}.png`);
-        const meta = await renderCaptionPng({
-            text: usable[i].text,
-            videoWidth,
-            style: captionStyle,
-            outPath
-        });
-        pngMeta.push({ ...meta, path: outPath, start: usable[i].start, end: usable[i].end });
+        let keyframes = buildCaptionAnimationKeyframes(usable[i], captionStyle);
+
+        // Keep FFmpeg input count bounded for long videos / dense captions.
+        const remaining = MAX_OVERLAYS - frameIndex;
+        if (keyframes.length > remaining) {
+            if (remaining <= 0) break;
+            // Downsample keyframes evenly
+            const step = keyframes.length / remaining;
+            const sampled = [];
+            for (let s = 0; s < remaining; s++) {
+                sampled.push(keyframes[Math.min(keyframes.length - 1, Math.floor(s * step))]);
+            }
+            // Fix timing to cover full cue
+            const cueStart = usable[i].start;
+            const cueEnd = usable[i].end;
+            const cueDur = Math.max(0.05, cueEnd - cueStart);
+            keyframes = sampled.map((kf, si) => ({
+                ...kf,
+                start: cueStart + (si / sampled.length) * cueDur,
+                end: cueStart + ((si + 1) / sampled.length) * cueDur
+            }));
+        }
+
+        for (const kf of keyframes) {
+            const outPath = path.join(workDir, `cap-overlay-${frameIndex}.png`);
+            await renderCaptionOverlayFrame({
+                text: kf.text,
+                style: captionStyle,
+                videoWidth,
+                videoHeight,
+                outPath,
+                progress: kf.progress
+            });
+            pngMeta.push({
+                path: outPath,
+                start: kf.start,
+                end: kf.end
+            });
+            frameIndex += 1;
+        }
     }
 
     const args = ['-y', '-i', videoPath];
@@ -447,13 +270,10 @@ async function exportWithOverlayBurn(videoPath, captions, captionStyle, outputPa
     pngMeta.forEach((meta, i) => {
         const inputIdx = i + 1;
         const outLabel = i === pngMeta.length - 1 ? 'vout' : `v${i}`;
-        const x = meta.isTopBar ? 0 : '(W-w)/2';
-        const y = meta.isTopBar
-            ? 0
-            : Math.max(20, Math.round(videoHeight * 0.88 - meta.height));
+        // Full-frame transparent PNGs — position at 0,0 to match preview layout.
         const enable = `between(t\\,${meta.start.toFixed(3)}\\,${meta.end.toFixed(3)})`;
         filterParts.push(
-            `[${lastLabel}][${inputIdx}:v]overlay=x=${x}:y=${y}:enable='${enable}'[${outLabel}]`
+            `[${lastLabel}][${inputIdx}:v]overlay=x=0:y=0:enable='${enable}'[${outLabel}]`
         );
         lastLabel = outLabel;
     });
@@ -472,7 +292,7 @@ async function exportWithOverlayBurn(videoPath, captions, captionStyle, outputPa
         outputPath
     );
 
-    console.log('FFmpeg overlay burn-in inputs:', pngMeta.length);
+    console.log('FFmpeg overlay burn-in inputs:', pngMeta.length, `${videoWidth}x${videoHeight}`);
     runFfmpeg(args);
 
     for (const meta of pngMeta) {
@@ -778,7 +598,32 @@ export const downloadExport = async (req, res) => {
         res.setHeader('Cache-Control', 'no-store');
 
         const fileStream = fs.createReadStream(filepath);
+        let cleaned = false;
+        const cleanupExport = () => {
+            if (cleaned) return;
+            cleaned = true;
+            // Remove export after the client has received it (temp storage).
+            setTimeout(() => {
+                try {
+                    if (fs.existsSync(filepath)) {
+                        fs.unlinkSync(filepath);
+                        console.log('Temp export deleted after download:', filename);
+                    }
+                } catch (cleanupError) {
+                    console.warn('Export cleanup failed:', cleanupError.message);
+                }
+            }, 2000);
+        };
+
         fileStream.pipe(res);
+        res.on('finish', cleanupExport);
+        res.on('close', cleanupExport);
+        fileStream.on('error', (streamError) => {
+            console.error('Download stream error:', streamError);
+            if (!res.headersSent) {
+                res.status(500).json({ error: 'Download failed', details: streamError.message });
+            }
+        });
 
         console.log('Streaming file:', filename);
     } catch (error) {
