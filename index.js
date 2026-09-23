@@ -1,9 +1,11 @@
 import express from 'express';
 import cors from 'cors';
+import http from 'http';
 import database from './config/database.js';
 import videoRoutes from './routes/videoRoutes.js';
 import captionRoutes from './routes/captionRoutes.js';
 import exportRoutes from './routes/exportRoutes.js';
+import { setupCaptionWebSocket } from './ws/captionSocket.js';
 
 const app = express();
 const PORT = process.env.PORT || 3001;
@@ -26,6 +28,10 @@ app.get('/health', (req, res) => {
     res.json({ status: 'ok' });
 });
 
-app.listen(PORT, () => {
+const server = http.createServer(app);
+setupCaptionWebSocket(server);
+
+server.listen(PORT, () => {
     console.log(`Server running on http://localhost:${PORT}`);
+    console.log(`Caption WebSocket: ws://localhost:${PORT}/ws/captions`);
 });

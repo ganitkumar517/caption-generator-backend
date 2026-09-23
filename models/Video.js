@@ -5,6 +5,9 @@ const videoSchema = new mongoose.Schema({
     originalName: String,
     path: String,
     url: String,
+    duration: Number,
+    originalDuration: Number,
+    trimmed: { type: Boolean, default: false },
     uploadedAt: { type: Date, default: Date.now }
 });
 

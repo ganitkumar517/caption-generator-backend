@@ -2,6 +2,7 @@ import mongoose from 'mongoose';
 
 const captionSchema = new mongoose.Schema({
     videoId: { type: mongoose.Schema.Types.ObjectId, ref: 'Video' },
+    language: { type: String, default: 'hi' },
     captions: [{
         id: String,
         start: Number,
